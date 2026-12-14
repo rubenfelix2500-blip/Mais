@@ -1,0 +1,60 @@
+name: APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 2 }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.9' }
+      - name: Preparar Android (licencas, CMake, plataforma)
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "cmake;3.22.1" "platforms;android-35" "build-tools;35.0.0" > /dev/null || true
+      - name: Compilar (qualquer projeto Android, com ou sem C++)
+        run: |
+          set -u
+          mkdir -p out work
+          FAIL=0
+
+          build() {   # $1 = nome, $2 = pasta onde esta o projeto
+            local name="$1" dir="$2" settings root
+            settings=$(find "$dir" \( -name settings.gradle -o -name settings.gradle.kts \) -not -path '*/__MACOSX/*' | awk '{print length, $0}' | sort -n | head -1 | cut -d' ' -f2-)
+            if [ -z "$settings" ]; then echo "::error::$name: nao encontrei settings.gradle"; return 1; fi
+            root=$(dirname "$settings")
+            echo "=== A compilar $name (pasta: $root) ==="
+            ( cd "$root"
+              if [ -f gradlew ]; then chmod +x gradlew; ./gradlew --no-daemon assembleDebug; else gradle --no-daemon assembleDebug; fi ) || return 1
+            local n=0
+            while IFS= read -r apk; do cp "$apk" "out/${name}_$(basename "$apk")"; n=$((n+1)); done < <(find "$root" -path '*/build/outputs/apk/debug/*.apk')
+            [ "$n" -gt 0 ] || { echo "::error::$name: compilou mas nao saiu nenhum APK"; return 1; }
+          }
+
+          # zips enviados neste commit; se nao houver, todos os zips; se nao houver zips, o proprio repositorio
+          mapfile -t ZIPS < <(git diff --name-only --diff-filter=AM HEAD~1 HEAD 2>/dev/null | grep -i '\.zip$' || true)
+          if [ "${#ZIPS[@]}" -eq 0 ]; then mapfile -t ZIPS < <(git ls-files | grep -i '\.zip$' || true); fi
+
+          if [ "${#ZIPS[@]}" -eq 0 ]; then
+            build repo . || FAIL=1
+          else
+            for z in "${ZIPS[@]}"; do
+              [ -f "$z" ] || continue
+              name=$(basename "$z" .zip | sed 's/[^A-Za-z0-9._-]/_/g')
+              rm -rf "work/$name"; mkdir -p "work/$name"
+              unzip -q -o "$z" -d "work/$name" || { echo "::error::nao consegui abrir $z"; FAIL=1; continue; }
+              build "$name" "work/$name" || FAIL=1
+            done
+          fi
+          ls -la out
+          exit $FAIL
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: apk
+          path: out/*.apk
+          if-no-files-found: warn
+          
